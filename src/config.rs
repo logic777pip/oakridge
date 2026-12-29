@@ -77,12 +77,13 @@ pub struct PathsConfig {
 
 impl Default for PathsConfig {
     fn default() -> Self {
+        // 默认留空/相对路径：各工具的本地安装位置由操作员在「模型与设置」里填写。
         Self {
-            pts_console_dir: r"D:\PTS-Console".into(),
-            scope_key: r"D:\PTS-Console\keys\operator.key".into(),
+            pts_console_dir: String::new(),
+            scope_key: "keys/operator.key".into(),
             scope_key_id: "operator-key".into(),
-            bluebox_dir: r"D:\tran_mod\blue-team-agent".into(),
-            memdebug_dir: r"D:\CEtest".into(),
+            bluebox_dir: String::new(),
+            memdebug_dir: String::new(),
         }
     }
 }

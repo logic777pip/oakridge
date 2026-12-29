@@ -6,16 +6,16 @@ oakridge 是 **只做编排** 的桌面应用（Rust + egui/eframe，单 exe，�
 
 | Agent | 项目 | 角色 | 接口 | 方向 |
 |---|---|---|---|---|
-| PTS-Console 红队 | `D:\PTS-Console`（pts-console） | 授权范围内渗透测试 | oakridge 提供 `http://127.0.0.1:8721/oakridge/v1/*`，pts-console 拉取已签名 scope + 授权任务并回报结果 | pts-console → oakridge |
-| Bluebox 蓝队 | `D:\tran_mod\blue-team-agent`（bluebox） | 应急响应 | `POST http://127.0.0.1:8730/api/agent/v1/tasks`（taskhub；非本机白名单主机必须 AES-256-GCM + HMAC 信封，全程审计） | oakridge → bluebox |
-| MemDebug 动态分析 | `D:\CEtest`（MemDebug） | bluebox 捕获 payload → Sandboxie 沙箱 → 动态分析 | `POST http://127.0.0.1:8740/api/agent/v1/dynamic/analyze`（仅 127.0.0.1，X-Agent-Token） | oakridge → memdebug |
+| PTS-Console 红队 | pts-console（`<pts-console 目录>`） | 授权范围内渗透测试 | oakridge 提供 `http://127.0.0.1:8721/oakridge/v1/*`，pts-console 拉取已签名 scope + 授权任务并回报结果 | pts-console → oakridge |
+| Bluebox 蓝队 | bluebox（`<bluebox 目录>`） | 应急响应 | `POST http://127.0.0.1:8730/api/agent/v1/tasks`（taskhub；非本机白名单主机必须 AES-256-GCM + HMAC 信封，全程审计） | oakridge → bluebox |
+| MemDebug 动态分析 | MemDebug（`<memdebug 目录>`） | bluebox 捕获 payload → Sandboxie 沙箱 → 动态分析 | `POST http://127.0.0.1:8740/api/agent/v1/dynamic/analyze`（仅 127.0.0.1，X-Agent-Token） | oakridge → memdebug |
 
 oakridge 自身**不执行任何针对目标的实际操作** —— 它只做分析、编排、授权签发（人工确认）与下发。
 
 ## 运行
 
 ```powershell
-cd D:\oakridge
+cd <oakridge 目录>
 cargo build --release
 .\target\release\oakridge.exe
 ```
@@ -93,7 +93,7 @@ data/
 ```powershell
 cargo test
 # 交叉验证（可选）：与 PTS-Console 的 pts-scope-sign.exe 同口径验签
-$env:PTS_SCOPE_SIGN_EXE='D:\PTS-Console\pts-scope-sign.exe'; $env:PTS_SCOPE_KEY='D:\PTS-Console\keys\operator.key'
+$env:PTS_SCOPE_SIGN_EXE='<pts-console 目录>\pts-scope-sign.exe'; $env:PTS_SCOPE_KEY='<pts-console 目录>\keys\operator.key'
 cargo test scope::tests::cross_check_with_pts_scope_sign
 ```
 
