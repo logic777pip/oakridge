@@ -47,9 +47,15 @@ pub fn list_models(cfg: &LlmConfig) -> Result<Vec<String>, String> {
     }
 }
 
-/// OpenAI 兼容 /chat/completions。无状态单轮：每次只发 system+user，不累积历史 —— 这是 oaakridge
+/// 一次对话的返回：正文 + token 用量（用量取服务端 usage；未提供时按字符估算）。
+pub struct ChatReply {
+    pub content: String,
+    pub tokens: usize,
+}
+
+/// OpenAI 兼容 /chat/completions。无状态单轮：每次只发 system+user，不累积历史 —— 这是 oakridge
 /// 控制 token 消耗的核心手段。
-pub fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String> {
+pub fn chat_with_usage(cfg: &LlmConfig, system: &str, user: &str) -> Result<ChatReply, String> {
     if cfg.model.trim().is_empty() {
         return Err("模型未配置（先填写 model）".into());
     }
@@ -78,7 +84,12 @@ pub fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String>
         }
         Err(e) => return Err(e.to_string()),
     };
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("响应不是合法 JSON：{}", e))?;
+    parse_chat_response(&text, system, user)
+}
+
+/// 解析 /chat/completions 响应：正文 + token 用量（usage.total_tokens 缺失时按字符估算）。
+pub fn parse_chat_response(text: &str, system: &str, user: &str) -> Result<ChatReply, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("响应不是合法 JSON：{}", e))?;
     let content = v
         .pointer("/choices/0/message/content")
         .and_then(|c| c.as_str())
@@ -86,7 +97,46 @@ pub fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String>
     if content.trim().is_empty() {
         return Err("模型返回了空内容".into());
     }
-    Ok(content.to_string())
+    let tokens = v
+        .pointer("/usage/total_tokens")
+        .and_then(|t| t.as_u64())
+        .map(|t| t as usize)
+        .unwrap_or_else(|| {
+            estimate_tokens(system) + estimate_tokens(user) + estimate_tokens(content)
+        });
+    Ok(ChatReply { content: content.to_string(), tokens })
+}
+
+pub fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String> {
+    chat_with_usage(cfg, system, user).map(|r| r.content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uses_server_usage_when_present() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"assessment\":\"ok\"}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}"#;
+        let r = parse_chat_response(body, "sys", "user").unwrap();
+        assert_eq!(r.tokens, 150);
+        assert!(r.content.contains("assessment"));
+    }
+
+    #[test]
+    fn parse_falls_back_to_estimate_without_usage() {
+        let body = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
+        let r = parse_chat_response(body, "sys", "some longer user prompt").unwrap();
+        assert!(r.tokens > 0);
+        assert!(r.tokens < 50);
+    }
+
+    #[test]
+    fn parse_rejects_empty_or_missing_choices() {
+        assert!(parse_chat_response(r#"{"choices":[]}"#, "s", "u").is_err());
+        assert!(parse_chat_response(r#"{"choices":[{"message":{"content":"  "}}]}"#, "s", "u").is_err());
+        assert!(parse_chat_response("not json", "s", "u").is_err());
+    }
 }
 
 /// 从模型输出里提取 JSON（容忍 ```json 围栏与前后解释文字）。

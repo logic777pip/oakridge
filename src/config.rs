@@ -105,6 +105,37 @@ impl Default for LocalApiConfig {
     }
 }
 
+/// 自动编排循环参数（「任务编排」页可调；随 config.json 持久化）。
+///
+/// 循环：下发任务 → 三个 agent 行动 → 回传结果 → oakridge 分析结果并下发下一轮，
+/// 直到 LLM 判断目标达成 / 无新任务 / 触及任一上限 / 操作员停止 / 等待回传超时。
+/// 这些上限就是「少烧 token」的硬闸门：每一轮都只在预算内分析一份压缩摘要。
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct LoopConfig {
+    /// 最大轮次（第 1 轮 = 初始任务；之后每轮由 LLM 根据回传结果决定是否继续）
+    pub max_rounds: usize,
+    /// 每轮最多下发几个任务
+    pub max_tasks_per_round: usize,
+    /// 整个循环最多下发多少任务
+    pub max_tasks_total: usize,
+    /// 循环 token 预算（服务端 usage.total_tokens，缺失时按字符估算）；到顶即停止并在状态里说明
+    pub token_budget: usize,
+    /// 单个任务等待回传结果的最长时间（秒）；超时记 failed 并继续判断
+    pub wait_timeout_s: u64,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            max_rounds: 5,
+            max_tasks_per_round: 4,
+            max_tasks_total: 20,
+            token_budget: 30000,
+            wait_timeout_s: 300,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Config {
     #[serde(default)]
@@ -119,6 +150,8 @@ pub struct Config {
     pub paths: PathsConfig,
     #[serde(default)]
     pub local_api: LocalApiConfig,
+    #[serde(rename = "loop", default)]
+    pub loop_cfg: LoopConfig,
 }
 
 impl Config {
@@ -148,6 +181,22 @@ impl Config {
         }
         if cfg.local_api.port == 0 {
             cfg.local_api.port = 8721;
+        }
+        let ld = LoopConfig::default();
+        if cfg.loop_cfg.max_rounds == 0 {
+            cfg.loop_cfg.max_rounds = ld.max_rounds;
+        }
+        if cfg.loop_cfg.max_tasks_per_round == 0 {
+            cfg.loop_cfg.max_tasks_per_round = ld.max_tasks_per_round;
+        }
+        if cfg.loop_cfg.max_tasks_total == 0 {
+            cfg.loop_cfg.max_tasks_total = ld.max_tasks_total;
+        }
+        if cfg.loop_cfg.token_budget == 0 {
+            cfg.loop_cfg.token_budget = ld.token_budget;
+        }
+        if cfg.loop_cfg.wait_timeout_s == 0 {
+            cfg.loop_cfg.wait_timeout_s = ld.wait_timeout_s;
         }
         let _ = cfg.save();
         cfg

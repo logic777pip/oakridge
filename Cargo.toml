@@ -1,6 +1,6 @@
 [package]
 name = "oakridge"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Oakridge — orchestration-only console for PTS-Console (red), Bluebox (blue) and MemDebug (dynamic payload analysis)"
 license = "MIT"

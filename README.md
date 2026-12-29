@@ -39,12 +39,65 @@ data/
 2. **情报与目标**：粘贴情报与目标 → 「分析（调用 LLM）」→ 评估 / 资产 / 假设 / 约束 / 建议任务 → 加入计划。
 3. **任务编排**：任务列表（agent / action / title / objective / targets / params JSON / rationale / status / result）；
    新增红/蓝/动态分析任务、保存/加载计划；「下发全部待办」—— 需已签发 scope（红队动作不在
-   `permitted_actions` 内会被拦下记 blocked）。
+   `permitted_actions` 内会被拦下记 blocked）。页面上方是 **自动编排循环** 控制区（见下）。
 4. **Scope 授权**：起草 scope 全部字段 → 「提交人工确认签发…」→ 确认窗口（显示摘要 + 勾选“已人工核对
    授权书与以上范围，确认签发” + 操作员）→ 用 `keys/operator.key` 做 HMAC-SHA256 签名（与 pts-console
    `pts-scope-sign.exe` 同一口径，已交叉验证）→ 写 `data/scopes/` 并通过本地接口交给 pts-console。
 5. **Agents 状态**：三端端点、健康检查、红队任务数 / 最近拉取时间 / 当前已签发 scope。
 6. **审计**：哈希链审计记录 + 「校验审计链」。
+
+## 自动编排循环（v1.0）
+
+oakridge 是一整套自动任务框架，而不是单次下发：
+
+```
+        ┌────────────────────────────────────────────────────────────┐
+        │  oakridge：目标 + 授权动作 + 已执行任务结果摘要              │
+        │     ↓ 下发（第 1 轮用现成待办/上次分析建议，不调 LLM；       │
+        │           后续每轮由 LLM 根据结果摘要给出下一批任务）        │
+        │  PTS-Console（红队，拉取 scope+任务，POST 回结果）            │
+        │  Bluebox（蓝队 taskhub，同步返回结果）                       │
+        │  MemDebug（动态分析，轮询到终态）                            │
+        │     ↓ 回传报告 / 输出结果                                   │
+        │  oakridge 合并结果 → 截断摘要 → 调 LLM：进展? 达成? 下一轮?   │
+        └───────────────┬───────────────────────────────▲────────────┘
+                        │ 未达成：去重后下发下一轮          │
+                        └───────────────────────────────┘
+```
+
+操作：在「任务编排」页填写 **目标** → 点 **开始自动编排**；可随时 **停止循环**。
+控制区显示 轮次 / 已下发任务数 / token 已用÷预算 / 实时状态与循环日志。
+
+### 循环何时结束（硬闸门，防跑飞 + 防烧 token）
+
+| 结束条件 | 说明 |
+|---|---|
+| **目标已达成** | LLM 返回 `goal_achieved=true` 或 `status=achieved` |
+| **模型判断 blocked** | LLM 返回 `status=blocked`（当前条件无法继续推进） |
+| **模型未给出新任务** | `next_tasks` 为空或全部被去重过滤 |
+| **本轮没有任何任务成功** | 全部 blocked/failed/超时 → 停下来等人工检查，不盲目再调 LLM |
+| **最大轮次**（默认 5） | `loop.max_rounds` |
+| **每轮最多任务**（默认 4） | `loop.max_tasks_per_round`，超出的下一轮不累计 |
+| **总任务上限**（默认 20） | `loop.max_tasks_total` |
+| **token 预算**（默认 30000） | `loop.token_budget`；累计 `usage.total_tokens`（缺失时按字符估算）到顶即停 |
+| **等待回传超时**（默认 300s） | `loop.wait_timeout_s`；超时任务记 failed 并继续判断 |
+| **操作员手动停止** | 「停止循环」/ 关闭应用 |
+
+循环只允许已签发 scope（`Scope 授权` 页人工确认后签发）生效；红队动作不在 `permitted_actions`
+内的任务会被拦下记 `blocked`；下发仍走三个 agent 的既有接口，oakridge 自己不执行任何目标操作。
+所有循环事件（`loop_started` / `loop_stopped` 及原因、轮次、token）写入哈希链审计。
+循环参数保存在 `data/config.json` 的 `loop` 段。
+
+### 循环里怎么省 token
+
+- **首轮不调 LLM**：优先用计划里已有待办，其次用「情报与目标」已缓存的分析建议；都没有才做一次初始规划（round 0，附带截断的 intel）。
+- **每轮只发一份压缩摘要**：系统提示（约 250 token）+「目标 / 轮次 / 剩余预算 / 授权动作 / 最近任务结果」；每个结果按 `max_result_chars`（默认 500）截断，摘要总长上限 3500 字符，超出从最新往前保留、旧的省略并标注条数。intel 只在 round 0 附带，不重复发送。
+- **无对话历史**：每轮 `system + user` 单轮请求，不累积上下文。
+- **任务去重**：同 `(agent, action, 规范化 targets)` 的任务只下发一次（`loopctl::eligible_next_tasks`），模型重复推荐不会重复执行/重复烧 token。
+- **真实用量记账**：读响应里的 `usage.total_tokens`（Ollama / llama.cpp / OpenAI 兼容端点均提供），累计到 token 预算硬上限。
+- **没必要就不调 LLM**：本轮全失败 → 直接停；模型给不出新任务 → 直接停。
+
+---
 
 ## 令牌消耗控制（LLM API）
 
@@ -97,5 +150,7 @@ $env:PTS_SCOPE_SIGN_EXE='<pts-console 目录>\pts-scope-sign.exe'; $env:PTS_SCOP
 cargo test scope::tests::cross_check_with_pts_scope_sign
 ```
 
-覆盖：scope 签名/验签往返 + 篡改检出 + pts-scope-sign.exe 交叉验签；信封密封/解开/篡改；
-截断保留首尾；`dump_envelope_for_interop` / `open_envelope_from_python` 与 bluebox 跨语言互操作。
+覆盖（18 项）：scope 签名/验签往返 + 篡改检出 + pts-scope-sign.exe 交叉验签；信封密封/解开/篡改；
+截断保留首尾；`dump_envelope_for_interop` / `open_envelope_from_python` 与 bluebox 跨语言互操作；
+自动编排循环：停止判定优先级（达成>受阻>预算>轮次>任务数）、任务去重与每轮上限、循环提示词有界且只含最新任务、
+LLM 响应 usage 解析与估算回退、多轮「下发→回传→再分析→达成」模拟。

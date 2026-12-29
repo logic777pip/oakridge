@@ -5,6 +5,7 @@ mod audit;
 mod bus;
 mod config;
 mod llm;
+mod loopctl;
 mod plan;
 mod scope;
 mod util;

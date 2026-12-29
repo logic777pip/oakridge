@@ -145,7 +145,7 @@ pub fn start_local_server(shared: Shared, host: String, port: u16, token: String
             let given = header_value(&request, "X-Oakridge-Token");
 
             if method == Method::Get && path == "/oakridge/v1/health" {
-                json_response(request, 200, &json!({"ok": true, "service": "oakridge", "version": "0.1.0"}));
+                json_response(request, 200, &json!({"ok": true, "service": "oakridge", "version": env!("CARGO_PKG_VERSION")}));
                 continue;
             }
 

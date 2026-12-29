@@ -7,6 +7,7 @@ use crate::audit::AuditLog;
 use crate::bus::{self, Shared};
 use crate::config::Config;
 use crate::llm;
+use crate::loopctl::{self, LoopVerdict};
 use crate::plan::{self, AgentKind, Analysis, PlanTask};
 use crate::scope::{self, ScopeDraft};
 use crate::util::{data_dir, now_iso};
@@ -27,6 +28,8 @@ enum Bg {
     Dispatched(String, AgentKind, Result<Value, String>),
     Polled(String, AgentKind, Result<Value, String>),
     Health(usize, Result<Value, String>),
+    /// 自动编排循环：LLM 返回的下一步决策 + 本次消耗的 token（usage.total_tokens 或估算）
+    LoopPlanned(Result<plan::LoopDecision, String>, usize),
 }
 
 pub struct App {
@@ -71,6 +74,19 @@ pub struct App {
     busy_llm: bool,
     last_poll: Instant,
     server_msg: String,
+
+    // ---- 自动编排循环（下发 → 行动 → 回传 → 再分析 → 再下发，直至目标达成）
+    loop_goal: String,
+    loop_active: bool,
+    loop_planning: bool,
+    loop_round: usize,
+    loop_round_ids: Vec<String>,
+    loop_dispatched_total: usize,
+    loop_tokens_used: usize,
+    loop_wait_started: Instant,
+    loop_status: String,
+    loop_log: Vec<String>,
+    red_seen: usize,
 }
 
 impl App {
@@ -125,6 +141,17 @@ impl App {
             busy_llm: false,
             last_poll: Instant::now() - Duration::from_secs(10),
             server_msg,
+            loop_goal: String::new(),
+            loop_active: false,
+            loop_planning: false,
+            loop_round: 0,
+            loop_round_ids: Vec::new(),
+            loop_dispatched_total: 0,
+            loop_tokens_used: 0,
+            loop_wait_started: Instant::now(),
+            loop_status: String::new(),
+            loop_log: Vec::new(),
+            red_seen: 0,
         }
     }
 
@@ -253,6 +280,67 @@ impl App {
                         Err(e) => format!("不可达：{}", e),
                     };
                 }
+                Bg::LoopPlanned(r, tokens) => {
+                    self.loop_planning = false;
+                    self.loop_tokens_used += tokens;
+                    if !self.loop_active {
+                        // 循环已被操作员停止：丢弃这次决策（token 仍计入已用，如实展示）
+                        ctx.request_repaint();
+                        return;
+                    }
+                    match r {
+                        Err(e) => {
+                            self.loop_stop(&format!("LLM 分析失败：{}", e));
+                        }
+                        Ok(d) => {
+                            if !d.assessment.trim().is_empty() {
+                                let a: String = d.assessment.chars().take(200).collect();
+                                self.loop_note(format!("评估：{}", a));
+                            }
+                            let verdict = loopctl::evaluate(
+                                d.goal_achieved,
+                                &d.status,
+                                self.loop_round,
+                                self.cfg.loop_cfg.max_rounds,
+                                self.loop_dispatched_total,
+                                self.cfg.loop_cfg.max_tasks_total,
+                                self.loop_tokens_used,
+                                self.cfg.loop_cfg.token_budget,
+                            );
+                            if let LoopVerdict::Continue = verdict {
+                                let cand = loopctl::eligible_next_tasks(
+                                    &d.next_tasks,
+                                    &self.plan,
+                                    self.cfg.loop_cfg.max_tasks_per_round.max(1),
+                                );
+                                if cand.is_empty() {
+                                    self.loop_stop("模型未给出新的可执行任务（为空或已去重）");
+                                } else {
+                                    let n = cand.len();
+                                    for r in cand {
+                                        if let Some(kind) = AgentKind::from_str(&r.agent) {
+                                            let mut t = PlanTask::new(kind, self.plan_seq);
+                                            self.plan_seq += 1;
+                                            t.title = r.title;
+                                            t.objective = r.objective;
+                                            t.action = r.action;
+                                            t.targets = r.targets;
+                                            t.params = r.params;
+                                            t.rationale = r.rationale;
+                                            t.expected = r.expected;
+                                            self.plan.push(t);
+                                        }
+                                    }
+                                    self.loop_note(format!("新增 {} 条任务，继续下一轮", n));
+                                    self.loop_dispatch_next(ctx);
+                                }
+                            } else {
+                                self.loop_stop(verdict.reason());
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -305,40 +393,52 @@ impl App {
     }
 
     fn dispatch_pending(&mut self, ctx: &egui::Context) {
-        let (signed, engagement) = {
-            let st = self.shared.lock().unwrap();
-            (st.signed_scope.clone(), st.scope_engagement.clone())
-        };
-        let Some(signed_scope) = signed else {
-            self.plan_msg = "未签发 scope：先在「Scope 授权」完成人工确认签发".into();
-            return;
-        };
-        let permitted: Vec<String> = signed_scope
-            .pointer("/permitted_actions")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let red_llm_ok = true;
-        let mut red_queued = 0usize;
-        let mut launched = 0usize;
-        let mut blocked = 0usize;
         let ids: Vec<String> = self
             .plan
             .iter()
             .filter(|t| matches!(t.status.as_str(), "pending" | "failed"))
             .map(|t| t.id.clone())
             .collect();
+        let (red_queued, launched, blocked) = self.dispatch_task_ids(ctx, &ids);
+        self.plan_msg = format!(
+            "已下发：红队排队 {}（等 PTS-Console 拉取），蓝队/动态分析 {}，被 scope 拦下 {}",
+            red_queued, launched, blocked
+        );
+    }
+
+    /// 下发指定的任务 id 到三个 agent；返回 (红队排队数, 蓝队/动态分析启动数, 被 scope/配置拦下数)。
+    fn dispatch_task_ids(&mut self, ctx: &egui::Context, ids: &[String]) -> (usize, usize, usize) {
+        let (signed, engagement) = {
+            let st = self.shared.lock().unwrap();
+            (st.signed_scope.clone(), st.scope_engagement.clone())
+        };
+        let Some(signed_scope) = signed else {
+            self.plan_msg = "未签发 scope：先在「Scope 授权」完成人工确认签发".into();
+            return (0, 0, 0);
+        };
+        let permitted: Vec<String> = signed_scope
+            .pointer("/permitted_actions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let mut red_queued = 0usize;
+        let mut launched = 0usize;
+        let mut blocked = 0usize;
         for id in ids {
-            let Some(idx) = self.plan.iter().position(|t| t.id == id) else { continue };
+            let Some(idx) = self.plan.iter().position(|t| &t.id == id) else { continue };
             let t = self.plan[idx].clone();
+            if !matches!(t.status.as_str(), "pending" | "failed") {
+                continue; // 只下发 pending / failed
+            }
             match t.agent {
                 AgentKind::Red => {
-                    if !permitted.contains(&t.action) || !red_llm_ok {
+                    if !permitted.contains(&t.action) {
                         self.plan[idx].status = "blocked".into();
                         self.plan[idx].result = format!(
-                            "动作 {} 不在已签发 scope 的 permitted_actions 内（或未授权模型端点）",
+                            "动作 {} 不在已签发 scope 的 permitted_actions 内",
                             t.action
                         );
+                        self.plan[idx].updated_at = now_iso();
                         blocked += 1;
                         continue;
                     }
@@ -348,7 +448,10 @@ impl App {
                 }
                 AgentKind::Blue => {
                     if !self.cfg.bluebox.enabled {
-                        self.plan_msg = "bluebox 端点未启用".into();
+                        self.plan[idx].status = "failed".into();
+                        self.plan[idx].result = "bluebox 端点未启用".into();
+                        self.plan[idx].updated_at = now_iso();
+                        blocked += 1;
                         continue;
                     }
                     self.plan[idx].status = "dispatched".into();
@@ -365,7 +468,10 @@ impl App {
                 }
                 AgentKind::Memdebug => {
                     if !self.cfg.memdebug.enabled {
-                        self.plan_msg = "memdebug 端点未启用".into();
+                        self.plan[idx].status = "failed".into();
+                        self.plan[idx].result = "memdebug 端点未启用".into();
+                        self.plan[idx].updated_at = now_iso();
+                        blocked += 1;
                         continue;
                     }
                     self.plan[idx].status = "dispatched".into();
@@ -382,21 +488,296 @@ impl App {
                 }
             }
         }
-        self.plan_msg = format!(
-            "已下发：红队排队 {}（等 PTS-Console 拉取），蓝队/动态分析 {}，被 scope 拦下 {}",
-            red_queued, launched, blocked
-        );
         // 把红队任务同步到共享状态，供 pts-console 的本地接口拉取
-        {
-            let mut st = self.shared.lock().unwrap();
-            st.red_tasks = self.plan.iter().filter(|t| t.agent == AgentKind::Red).cloned().collect();
-        }
+        self.sync_red_tasks();
         ctx.request_repaint();
+        (red_queued, launched, blocked)
     }
 
     fn sync_red_tasks(&self) {
         let mut st = self.shared.lock().unwrap();
         st.red_tasks = self.plan.iter().filter(|t| t.agent == AgentKind::Red).cloned().collect();
+    }
+
+    // ------------------------------------------------------------------ 自动编排循环
+    //
+    // 循环：下发任务 → 三个 agent 行动 → 回传结果 → oakridge 分析结果摘要 → 下发下一轮 → …
+    // 直到：目标达成 / 模型判断 blocked / 无新任务 / 达到轮次·任务数·token 预算上限 / 操作员停止 /
+    //       本轮没有任何任务成功执行（停下来等人工检查，不盲目继续烧 token）。
+
+    fn loop_note(&mut self, s: String) {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        self.loop_log.push(format!("{} {}", ts, s));
+        if self.loop_log.len() > 300 {
+            self.loop_log.remove(0);
+        }
+    }
+
+    fn loop_stop(&mut self, reason: &str) {
+        if !self.loop_active {
+            return;
+        }
+        self.loop_active = false;
+        self.loop_planning = false;
+        self.loop_round_ids.clear();
+        self.loop_status = format!("循环结束：{}", reason);
+        self.loop_note(format!("循环结束：{}（轮次 {}，已下发 {} 个任务，tokens {}）",
+            reason, self.loop_round, self.loop_dispatched_total, self.loop_tokens_used));
+        let _ = self.audit.append(
+            "loop_stopped",
+            serde_json::json!({
+                "reason": reason,
+                "rounds": self.loop_round,
+                "tasks_dispatched": self.loop_dispatched_total,
+                "tokens_used": self.loop_tokens_used,
+                "goal": self.loop_goal,
+            }),
+        );
+    }
+
+    /// 把 pts-console 通过本地接口回报的红队任务结果合并回计划（loop / 手动下发都生效）。
+    fn merge_red_results(&mut self) {
+        let results: Vec<Value> = {
+            let st = self.shared.lock().unwrap();
+            st.red_results.clone()
+        };
+        while self.red_seen < results.len() {
+            let rec = &results[self.red_seen];
+            self.red_seen += 1;
+            let id = rec.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+            let status = rec.get("status").and_then(|v| v.as_str()).unwrap_or("done");
+            let summary = rec.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(t) = self.plan.iter_mut().find(|t| t.id == id) {
+                if !loopctl::is_terminal_status(&t.status) {
+                    t.status = status.to_string();
+                    t.result = summary.chars().take(1500).collect();
+                    t.updated_at = now_iso();
+                }
+            }
+        }
+    }
+
+    /// 操作员点「开始自动编排」：校验前置条件 → 激活循环 → 下发第 1 轮。
+    /// 首轮优先用现成待办/上次分析建议（不再调 LLM）；两者都没有才调 LLM 做初始规划。
+    fn loop_begin(&mut self, ctx: &egui::Context) {
+        if self.loop_active {
+            return;
+        }
+        if self.loop_goal.trim().is_empty() {
+            self.loop_status = "请先填写目标（循环要达成的结果）".into();
+            return;
+        }
+        let (has_scope, engagement) = {
+            let st = self.shared.lock().unwrap();
+            (st.signed_scope.is_some(), st.scope_engagement.clone())
+        };
+        if !has_scope {
+            self.loop_status = "未签发 scope：先在「Scope 授权」完成人工确认签发".into();
+            return;
+        }
+        if !self.cfg.llm.model.trim().is_empty() && self.cfg.llm.base_url.trim().is_empty() {
+            self.loop_status = "模型未配置：先在「模型与设置」填写 base_url / model".into();
+            return;
+        }
+        if self.cfg.loop_cfg.token_budget == 0 {
+            self.cfg.loop_cfg.token_budget = 30000;
+        }
+        let _ = self.cfg.save();
+
+        self.loop_active = true;
+        self.loop_planning = false;
+        self.loop_round = 0;
+        self.loop_round_ids.clear();
+        self.loop_dispatched_total = 0;
+        self.loop_tokens_used = 0;
+        self.loop_log.clear();
+        self.loop_wait_started = Instant::now();
+        self.red_seen = self.shared.lock().unwrap().red_results.len();
+        self.loop_status = "自动编排启动…".into();
+        self.loop_note(format!("自动编排开始（engagement={}）：目标「{}」", engagement, self.loop_goal.trim()));
+        let _ = self.audit.append(
+            "loop_started",
+            serde_json::json!({"goal": self.loop_goal, "engagement": engagement}),
+        );
+
+        // 首轮：优先现有待办；否则用「情报与目标」里已有的分析建议；都不消耗额外 token
+        if !self.plan.iter().any(|t| t.status == "pending") {
+            if let Some(a) = self.analysis.clone() {
+                let mut tasks = a.to_tasks(self.plan_seq);
+                self.plan_seq += tasks.len();
+                self.plan.append(&mut tasks);
+                self.loop_note("首轮使用「情报与目标」里已有的分析建议（未额外调用 LLM）".into());
+            }
+        }
+        if self.plan.iter().any(|t| t.status == "pending") {
+            self.loop_dispatch_next(ctx);
+        } else {
+            self.loop_note("没有现成任务：调用 LLM 做初始规划（round 0）".into());
+            self.loop_request_plan(ctx);
+        }
+    }
+
+    /// 从计划里取 pending 任务下发为下一轮（受每轮上限与总任务上限约束）。
+    fn loop_dispatch_next(&mut self, ctx: &egui::Context) {
+        let per_round = self.cfg.loop_cfg.max_tasks_per_round.max(1);
+        let total_left = self.cfg.loop_cfg.max_tasks_total.saturating_sub(self.loop_dispatched_total);
+        let cap = per_round.min(total_left);
+        if cap == 0 {
+            self.loop_stop("达到总任务上限");
+            return;
+        }
+        let ids: Vec<String> = self
+            .plan
+            .iter()
+            .filter(|t| t.status == "pending")
+            .take(cap)
+            .map(|t| t.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.loop_stop("没有可下发的待办任务");
+            return;
+        }
+        let (red_queued, launched, blocked) = self.dispatch_task_ids(ctx, &ids);
+        self.loop_round += 1;
+        self.loop_dispatched_total += ids.len();
+        self.loop_round_ids = ids.clone();
+        self.loop_wait_started = Instant::now();
+        self.loop_status = format!(
+            "第 {} 轮：等待 {}/{} 个任务回传（红队排队 {}，蓝队/动态分析 {}，被拦 {}）",
+            self.loop_round, ids.len(), cap, red_queued, launched, blocked
+        );
+        self.plan_msg = self.loop_status.clone();
+        self.loop_note(format!("第 {} 轮下发 {} 个任务：{}", self.loop_round, ids.len(), ids.join(",")));
+        ctx.request_repaint();
+    }
+
+    /// 请求 LLM 根据「目标 + 已执行任务结果摘要」给出下一轮任务或达成判定。
+    fn loop_request_plan(&mut self, ctx: &egui::Context) {
+        let permitted: Vec<String> = {
+            let st = self.shared.lock().unwrap();
+            st.signed_scope
+                .as_ref()
+                .and_then(|s| s.pointer("/permitted_actions"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default()
+        };
+        let executed: Vec<plan::ExecutedSummary> = self
+            .plan
+            .iter()
+            .filter(|t| loopctl::is_terminal_status(&t.status))
+            .map(|t| plan::ExecutedSummary {
+                id: t.id.clone(),
+                agent: t.agent.as_str().to_string(),
+                action: t.action.clone(),
+                status: t.status.clone(),
+                result: t.result.clone(),
+            })
+            .collect();
+        let left = self.cfg.loop_cfg.token_budget.saturating_sub(self.loop_tokens_used);
+        let user = plan::build_loop_prompt(
+            self.loop_goal.trim(),
+            &self.intel,
+            self.loop_round,
+            self.cfg.loop_cfg.max_rounds,
+            left,
+            &permitted,
+            &executed,
+            self.cfg.llm.max_result_chars,
+            3500,
+        );
+        let cfg = self.cfg.llm.clone();
+        let tx = self.tx.clone();
+        self.loop_planning = true;
+        self.loop_status = format!("第 {} 轮：LLM 分析结果摘要中…（剩余预算 {} tokens）", self.loop_round, left);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let (r, tokens) = match llm::chat_with_usage(&cfg, plan::LOOP_SYSTEM_PROMPT, &user) {
+                Ok(reply) => {
+                    let decision = llm::extract_json(&reply.content)
+                        .and_then(|v| serde_json::from_value::<plan::LoopDecision>(v).ok())
+                        .unwrap_or_else(|| plan::LoopDecision {
+                            assessment: reply.content.clone(),
+                            status: "in_progress".into(),
+                            ..Default::default()
+                        });
+                    (Ok(decision), reply.tokens)
+                }
+                Err(e) => (Err(e), 0),
+            };
+            let _ = tx.send(Bg::LoopPlanned(r, tokens));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 当前轮的所有任务都已到终态（或等待超时）→ 决定继续/停止。
+    fn loop_after_round(&mut self, ctx: &egui::Context, round_ids: &[String]) {
+        self.loop_round_ids.clear();
+        // 硬上限
+        if self.loop_round >= self.cfg.loop_cfg.max_rounds {
+            self.loop_stop("达到最大轮次");
+            return;
+        }
+        if self.loop_dispatched_total >= self.cfg.loop_cfg.max_tasks_total {
+            self.loop_stop("达到总任务上限");
+            return;
+        }
+        if self.cfg.loop_cfg.token_budget > 0 && self.loop_tokens_used >= self.cfg.loop_cfg.token_budget {
+            self.loop_stop("token 预算用尽");
+            return;
+        }
+        let any_done = round_ids.iter().any(|id| {
+            self.plan
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.status == "done")
+                .unwrap_or(false)
+        });
+        if !any_done {
+            self.loop_stop("本轮没有任何任务成功执行（全部 blocked/failed/超时），等待人工检查后再启动");
+            return;
+        }
+        self.loop_request_plan(ctx);
+    }
+
+    fn loop_tick(&mut self, ctx: &egui::Context) {
+        if !self.loop_active {
+            return;
+        }
+        if self.loop_planning {
+            ctx.request_repaint_after(Duration::from_millis(600));
+            return;
+        }
+        if self.loop_round_ids.is_empty() {
+            return;
+        }
+        let ids = self.loop_round_ids.clone();
+        let pending = ids.iter().any(|id| {
+            self.plan
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| !loopctl::is_terminal_status(&t.status))
+                .unwrap_or(false)
+        });
+        if pending {
+            let timeout = self.cfg.loop_cfg.wait_timeout_s.max(5);
+            if self.loop_wait_started.elapsed() > Duration::from_secs(timeout) {
+                for id in &ids {
+                    if let Some(t) = self.plan.iter_mut().find(|t| &t.id == id) {
+                        if !loopctl::is_terminal_status(&t.status) {
+                            t.status = "failed".into();
+                            t.result = format!("等待回传超时（{}s）", timeout);
+                            t.updated_at = now_iso();
+                        }
+                    }
+                }
+                self.loop_note("本轮等待回传超时：未完成任务记为 failed".into());
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(800));
+                return;
+            }
+        }
+        self.loop_after_round(ctx, &ids);
     }
 
     fn save_plan(&mut self) {
@@ -470,6 +851,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_bg(ctx);
         self.poll_running(ctx);
+        self.merge_red_results();
+        self.loop_tick(ctx);
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -509,10 +892,11 @@ impl eframe::App for App {
             }
             ui.add_space(12.0);
             ui.small("令牌消耗控制");
-            ui.small("· 只对单次显式操作调 LLM");
-            ui.small("· 无历史累积（system+user）");
+            ui.small("· 无历史累积（system+user 单轮）");
             ui.small("· 情报/结果按上限截断");
             ui.small("· 相同情报复用上次分析");
+            ui.small("· 自动循环只传结果摘要并去重");
+            ui.small("· 轮次/任务数/token 预算硬上限");
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -839,6 +1223,68 @@ impl App {
             }
             if !self.plan_msg.is_empty() {
                 ui.label(&self.plan_msg);
+            }
+        });
+        ui.separator();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.heading("自动编排循环：下发 → 行动 → 回传 → 再分析 → 再下发 … 直至目标达成");
+            ui.label("每轮结束后把「已执行任务的结果摘要」（截断 + 去重）送回 LLM，由它评估进展并给出下一轮任务或判定达成。");
+            ui.horizontal(|ui| {
+                ui.label("目标");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.loop_goal)
+                        .desired_width(640.0)
+                        .hint_text("例如：完成授权范围内的暴露面评估，给出可利用项与蓝队检测建议"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("最大轮次");
+                ui.add(egui::DragValue::new(&mut self.cfg.loop_cfg.max_rounds).range(1..=50));
+                ui.label("每轮最多任务");
+                ui.add(egui::DragValue::new(&mut self.cfg.loop_cfg.max_tasks_per_round).range(1..=8));
+                ui.label("总任务上限");
+                ui.add(egui::DragValue::new(&mut self.cfg.loop_cfg.max_tasks_total).range(1..=200));
+                ui.label("token 预算");
+                ui.add(egui::DragValue::new(&mut self.cfg.loop_cfg.token_budget).range(1000..=500000));
+                ui.label("等待回传超时(s)");
+                ui.add(egui::DragValue::new(&mut self.cfg.loop_cfg.wait_timeout_s).range(10..=3600));
+            });
+            ui.horizontal(|ui| {
+                let can = self.shared.lock().unwrap().signed_scope.is_some();
+                if ui
+                    .add_enabled(!self.loop_active && can, egui::Button::new("开始自动编排"))
+                    .clicked()
+                {
+                    self.loop_begin(ctx);
+                }
+                if ui.add_enabled(self.loop_active, egui::Button::new("停止循环")).clicked() {
+                    self.loop_stop("操作员手动停止");
+                }
+                if !can {
+                    ui.colored_label(egui::Color32::from_rgb(200, 160, 90), "需先在「Scope 授权」签发");
+                }
+                if self.loop_active {
+                    ui.colored_label(egui::Color32::from_rgb(120, 200, 150), "循环运行中");
+                }
+                ui.label(format!(
+                    "轮次 {}/{} · 已下发 {}/{} · tokens {}/{}",
+                    self.loop_round,
+                    self.cfg.loop_cfg.max_rounds,
+                    self.loop_dispatched_total,
+                    self.cfg.loop_cfg.max_tasks_total,
+                    self.loop_tokens_used,
+                    self.cfg.loop_cfg.token_budget
+                ));
+            });
+            if !self.loop_status.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(200, 180, 100), &self.loop_status);
+            }
+            if !self.loop_log.is_empty() {
+                egui::ScrollArea::vertical().max_height(140.0).id_salt("loop_log").show(ui, |ui| {
+                    for line in self.loop_log.iter().rev().take(60) {
+                        ui.small(line);
+                    }
+                });
             }
         });
         ui.separator();
