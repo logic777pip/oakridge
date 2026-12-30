@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 use crate::audit::AuditLog;
 use crate::bus::{self, Shared};
 use crate::config::Config;
+use crate::guard;
 use crate::llm;
 use crate::loopctl::{self, LoopVerdict};
 use crate::plan::{self, AgentKind, Analysis, PlanTask};
+use crate::rag;
 use crate::scope::{self, ScopeDraft};
 use crate::util::{data_dir, now_iso};
 
@@ -22,14 +24,23 @@ enum Tab {
     Audit,
 }
 
+/// 防幻觉校验所需的上下文：有哪些引用合法、授权范围与动作。
+#[derive(Clone, Default)]
+struct GuardCtx {
+    executed_ids: Vec<String>,
+    knowledge_refs: Vec<String>,
+    scope: guard::ScopeTargets,
+    permitted: Vec<String>,
+}
+
 enum Bg {
     Models(Result<Vec<String>, String>),
     Analyzed(Result<Analysis, String>, String),
     Dispatched(String, AgentKind, Result<Value, String>),
     Polled(String, AgentKind, Result<Value, String>),
     Health(usize, Result<Value, String>),
-    /// 自动编排循环：LLM 返回的下一步决策 + 本次消耗的 token（usage.total_tokens 或估算）
-    LoopPlanned(Result<plan::LoopDecision, String>, usize),
+    /// 自动编排循环：LLM 返回的下一步决策 + 本次消耗的 token + 防幻觉校验上下文
+    LoopPlanned(Result<plan::LoopDecision, String>, usize, GuardCtx),
 }
 
 pub struct App {
@@ -87,6 +98,12 @@ pub struct App {
     loop_status: String,
     loop_log: Vec<String>,
     red_seen: usize,
+
+    // ---- RAG 向量知识库（红队/蓝队 + 共享防幻觉规则）
+    kb: rag::KnowledgeBase,
+    kb_status: String,
+    /// 最近一次分析注入的知识片段编号（K1..Kn 与其块 id），用于防幻觉校验
+    last_knowledge_refs: Vec<String>,
 }
 
 impl App {
@@ -106,6 +123,13 @@ impl App {
         }
         let (tx, rx) = channel();
         let operator = std::env::var("USERNAME").unwrap_or_else(|_| "operator".into());
+        let (kb, kb_status) = if cfg.rag.enabled {
+            let k = rag::KnowledgeBase::load(&cfg.rag);
+            let st = k.status.clone();
+            (k, st)
+        } else {
+            (rag::KnowledgeBase::build(&[], &[]), "RAG 已禁用".into())
+        };
         Self {
             cfg,
             shared,
@@ -152,6 +176,9 @@ impl App {
             loop_status: String::new(),
             loop_log: Vec::new(),
             red_seen: 0,
+            kb,
+            kb_status,
+            last_knowledge_refs: Vec::new(),
         }
     }
 
@@ -186,8 +213,94 @@ impl App {
             &d.requires_approval,
             self.cfg.llm.max_intel_chars,
         );
-        let est = llm::estimate_tokens(plan::SYSTEM_PROMPT) + llm::estimate_tokens(&user);
+        let mut est = llm::estimate_tokens(plan::SYSTEM_PROMPT) + llm::estimate_tokens(&user);
+        if self.cfg.rag.enabled {
+            // 知识片段按上限估算（不在这里真的检索，避免每帧重算）
+            est += self.cfg.rag.top_k * (self.cfg.rag.max_snippet_chars / 2 + 12);
+        }
         (user, est)
+    }
+
+    /// 当前已签发 scope 的防幻觉校验上下文（未签发时返回空上下文）。
+    fn guard_ctx(&self) -> GuardCtx {
+        let st = self.shared.lock().unwrap();
+        match &st.signed_scope {
+            Some(v) => {
+                let permitted = v
+                    .pointer("/permitted_actions")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                GuardCtx {
+                    executed_ids: Vec::new(),
+                    knowledge_refs: Vec::new(),
+                    scope: guard::ScopeTargets::from_scope_json(v),
+                    permitted,
+                }
+            }
+            None => GuardCtx::default(),
+        }
+    }
+
+    /// 用 RAG 检索知识片段：查询 = 目标 + 输入文本（含最近结果指标），返回 (片段, 全部合法引用编号)。
+    fn retrieve_knowledge(&self, query: &str) -> (Vec<plan::KnowledgeSnippet>, Vec<String>) {
+        if !self.cfg.rag.enabled || self.kb.chunks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let hits = self.kb.search(
+            query,
+            self.cfg.rag.top_k.max(1),
+            self.cfg.rag.min_score,
+            self.cfg.rag.max_snippet_chars.max(40),
+        );
+        let snippets: Vec<plan::KnowledgeSnippet> = hits.iter().map(plan::KnowledgeSnippet::from).collect();
+        let mut refs: Vec<String> = Vec::new();
+        for h in &hits {
+            refs.push(h.label.clone());
+            refs.push(h.chunk_id.clone());
+        }
+        (snippets, refs)
+    }
+
+    /// 把（可能来自 LLM 的）建议任务经防幻觉校验后加入计划；返回 (加入条数, 校验报告)。
+    fn add_recommended_tasks(&mut self, recs: &[plan::RecommendedTask]) -> (usize, guard::GroundingReport) {
+        let mut rep = guard::GroundingReport::default();
+        let has_scope = self.shared.lock().unwrap().signed_scope.is_some();
+        let mut list: Vec<plan::RecommendedTask> = recs.to_vec();
+        if has_scope {
+            let ctx = self.guard_ctx();
+            guard::validate_tasks(
+                &mut list,
+                &ctx.executed_ids,
+                &self.last_knowledge_refs,
+                &ctx.scope,
+                &ctx.permitted,
+                &mut rep,
+            );
+        } else {
+            // 未签发 scope 时只做 agent 归一化，不做范围/动作判定（签发后下发时再拦）
+            for t in list.iter_mut() {
+                if let Some(k) = AgentKind::from_str(&t.agent) {
+                    t.agent = k.as_str().to_string();
+                }
+            }
+        }
+        let n = list.len();
+        for r in list {
+            let Some(kind) = AgentKind::from_str(&r.agent) else { continue };
+            let mut t = PlanTask::new(kind, self.plan_seq);
+            self.plan_seq += 1;
+            t.title = r.title;
+            t.objective = r.objective;
+            t.action = r.action;
+            t.targets = r.targets;
+            t.params = r.params;
+            t.rationale = r.rationale;
+            t.expected = r.expected;
+            self.plan.push(t);
+        }
+        self.sync_red_tasks();
+        (n, rep)
     }
 
     fn handle_bg(&mut self, ctx: &egui::Context) {
@@ -280,7 +393,7 @@ impl App {
                         Err(e) => format!("不可达：{}", e),
                     };
                 }
-                Bg::LoopPlanned(r, tokens) => {
+                Bg::LoopPlanned(r, tokens, gctx) => {
                     self.loop_planning = false;
                     self.loop_tokens_used += tokens;
                     if !self.loop_active {
@@ -292,10 +405,35 @@ impl App {
                         Err(e) => {
                             self.loop_stop(&format!("LLM 分析失败：{}", e));
                         }
-                        Ok(d) => {
+                        Ok(mut d) => {
+                            // 防幻觉校验：剔除不存在的引用 / 越界目标 / 未授权动作的任务
+                            let g = guard::validate_loop_decision(
+                                &mut d,
+                                &gctx.executed_ids,
+                                &gctx.knowledge_refs,
+                                &gctx.scope,
+                                &gctx.permitted,
+                            );
+                            if g.has_findings() {
+                                let s = g.summary();
+                                self.loop_note(format!("防幻觉校验：{}", s));
+                                let _ = self.audit.append(
+                                    "grounding_guard",
+                                    serde_json::json!({
+                                        "round": self.loop_round,
+                                        "invalid_refs": g.invalid_refs,
+                                        "dropped_targets": g.dropped_targets,
+                                        "dropped_tasks": g.dropped_tasks,
+                                        "notes": g.notes,
+                                    }),
+                                );
+                            }
                             if !d.assessment.trim().is_empty() {
                                 let a: String = d.assessment.chars().take(200).collect();
                                 self.loop_note(format!("评估：{}", a));
+                            }
+                            if !d.evidence_refs.is_empty() {
+                                self.loop_note(format!("依据引用：{}", d.evidence_refs.join(",")));
                             }
                             let verdict = loopctl::evaluate(
                                 d.goal_achieved,
@@ -651,7 +789,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// 请求 LLM 根据「目标 + 已执行任务结果摘要」给出下一轮任务或达成判定。
+    /// 请求 LLM 根据「目标 + 已执行任务结果摘要 + RAG 知识片段」给出下一轮任务或达成判定。
     fn loop_request_plan(&mut self, ctx: &egui::Context) {
         let permitted: Vec<String> = {
             let st = self.shared.lock().unwrap();
@@ -662,6 +800,7 @@ impl App {
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default()
         };
+        let lead_ctx = self.guard_ctx();
         let executed: Vec<plan::ExecutedSummary> = self
             .plan
             .iter()
@@ -674,6 +813,31 @@ impl App {
                 result: t.result.clone(),
             })
             .collect();
+        let executed_ids: Vec<String> = executed.iter().map(|e| e.id.clone()).collect();
+
+        // RAG 检索：查询 = 目标 + 最近若干条结果的摘要（只取尾部，控制检索输入长度）
+        let recent: String = executed
+            .iter()
+            .rev()
+            .take(6)
+            .map(|e| format!("{} {} {} {}", e.agent, e.action, e.status, e.result))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = format!(
+            "{} {} {}",
+            self.loop_goal.trim(),
+            if self.loop_round == 0 { self.intel.chars().take(600).collect::<String>() } else { String::new() },
+            recent.chars().take(1200).collect::<String>()
+        );
+        let (knowledge, knowledge_refs) = self.retrieve_knowledge(&query);
+        if !knowledge.is_empty() {
+            self.loop_note(format!(
+                "注入知识片段 {} 条（{}）",
+                knowledge.len(),
+                knowledge.iter().map(|k| k.label.clone()).collect::<Vec<_>>().join(",")
+            ));
+        }
+
         let left = self.cfg.loop_cfg.token_budget.saturating_sub(self.loop_tokens_used);
         let user = plan::build_loop_prompt(
             self.loop_goal.trim(),
@@ -683,6 +847,7 @@ impl App {
             left,
             &permitted,
             &executed,
+            &knowledge,
             self.cfg.llm.max_result_chars,
             3500,
         );
@@ -691,21 +856,27 @@ impl App {
         self.loop_planning = true;
         self.loop_status = format!("第 {} 轮：LLM 分析结果摘要中…（剩余预算 {} tokens）", self.loop_round, left);
         let ctx2 = ctx.clone();
+        let gctx = GuardCtx {
+            executed_ids,
+            knowledge_refs,
+            scope: lead_ctx.scope,
+            permitted,
+        };
         std::thread::spawn(move || {
-            let (r, tokens) = match llm::chat_with_usage(&cfg, plan::LOOP_SYSTEM_PROMPT, &user) {
-                Ok(reply) => {
-                    let decision = llm::extract_json(&reply.content)
-                        .and_then(|v| serde_json::from_value::<plan::LoopDecision>(v).ok())
-                        .unwrap_or_else(|| plan::LoopDecision {
-                            assessment: reply.content.clone(),
-                            status: "in_progress".into(),
-                            ..Default::default()
-                        });
-                    (Ok(decision), reply.tokens)
-                }
+            let (r, tokens) = match llm::chat_json_with_repair::<plan::LoopDecision, _>(
+                &cfg,
+                plan::LOOP_SYSTEM_PROMPT,
+                &user,
+                plan::LOOP_REPAIR_PROMPT,
+                |v| {
+                    serde_json::from_value::<plan::LoopDecision>(v.clone())
+                        .map_err(|e| format!("schema 不匹配：{}", e))
+                },
+            ) {
+                Ok(pair) => (Ok(pair.0), pair.1),
                 Err(e) => (Err(e), 0),
             };
-            let _ = tx.send(Bg::LoopPlanned(r, tokens));
+            let _ = tx.send(Bg::LoopPlanned(r, tokens, gctx));
             ctx2.request_repaint();
         });
     }
@@ -1002,6 +1173,42 @@ impl App {
             ui.small("非本机（白名单主机）的 bluebox 请求一律走 AES-256-GCM + HMAC-SHA256 信封，与「强制加密」无关。");
 
             ui.separator();
+            ui.heading("RAG 向量知识库（红队/蓝队方法论语料，防幻觉）");
+            ui.label("本地哈希嵌入（不调 embedding API，零 token 成本）；检索到的方法论片段以 [K1]..[Kn] 注入提示词，并由防幻觉校验核对引用/目标/动作。");
+            ui.checkbox(&mut self.cfg.rag.enabled, "启用 RAG 知识注入");
+            let (total, red, blue, shared) = self.kb.stats();
+            ui.small(format!(
+                "语料：共 {} 块（红队 {} / 蓝队 {} / 共享 {}） · 维度 {} · 状态：{}",
+                total, red, blue, shared, self.kb.dims,
+                if self.kb_status.is_empty() { "—" } else { self.kb_status.as_str() }
+            ));
+            egui::Grid::new("rag_grid").num_columns(2).show(ui, |ui| {
+                ui.label("top_k（每次注入片段数）");
+                ui.add(egui::DragValue::new(&mut self.cfg.rag.top_k).range(0..=8));
+                ui.end_row();
+                ui.label("max_snippet_chars（每片段字符上限）");
+                ui.add(egui::DragValue::new(&mut self.cfg.rag.max_snippet_chars).range(60..=800));
+                ui.end_row();
+                ui.label("min_score（最低相似度）");
+                ui.add(egui::Slider::new(&mut self.cfg.rag.min_score, 0.0..=0.6));
+                ui.end_row();
+                ui.label("额外语料目录（可留空，data/kb 始终生效）");
+                ui.text_edit_singleline(&mut self.cfg.rag.kb_dir);
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                if ui.button("重建知识索引").clicked() {
+                    self.kb = rag::KnowledgeBase::rebuild(&self.cfg.rag);
+                    self.kb_status = self.kb.status.clone();
+                }
+                if ui.button("重新载入知识库").clicked() {
+                    self.kb = rag::KnowledgeBase::load(&self.cfg.rag);
+                    self.kb_status = self.kb.status.clone();
+                }
+                ui.small("新增/修改 data/kb/**/*.md 后点「重建知识索引」；语料 hash 变化会自动重建。");
+            });
+
+            ui.separator();
             ui.heading("路径与本地接口");
             egui::Grid::new("path_grid").num_columns(2).show(ui, |ui| {
                 ui.label("pts-console 目录");
@@ -1073,13 +1280,21 @@ impl App {
                     self.analysis_msg = "情报未变化，复用上次分析结果".into();
                 } else {
                     let d = self.draft_from_fields();
-                    let user = plan::build_user_prompt(
+                    // RAG：用情报与目标检索红/蓝队知识片段
+                    let query = format!("{} {}", self.targets().join(" "), self.intel.chars().take(1200).collect::<String>());
+                    let (knowledge, knowledge_refs) = self.retrieve_knowledge(&query);
+                    self.last_knowledge_refs = knowledge_refs;
+                    if !knowledge.is_empty() {
+                        self.analysis_msg = format!("已注入知识片段 {} 条", knowledge.len());
+                    }
+                    let user = plan::build_analyze_prompt(
                         &self.intel,
                         &self.targets(),
                         &d.engagement_id,
                         &d.permitted_actions,
                         &d.requires_approval,
                         self.cfg.llm.max_intel_chars,
+                        &knowledge,
                     );
                     let cfg = self.cfg.llm.clone();
                     let tx = self.tx.clone();
@@ -1087,12 +1302,26 @@ impl App {
                     self.analysis_msg = "分析中…".into();
                     let ctx2 = ctx.clone();
                     std::thread::spawn(move || {
-                        let res = llm::chat(&cfg, plan::SYSTEM_PROMPT, &user).map(|text| {
-                            llm::extract_json(&text)
-                                .and_then(|v| serde_json::from_value::<Analysis>(v).ok())
-                                .unwrap_or_else(|| {
-                                    Analysis { assessment: text.clone(), ..Default::default() }
-                                })
+                        let res = llm::chat_json_with_repair::<Analysis, _>(
+                            &cfg,
+                            plan::SYSTEM_PROMPT,
+                            &user,
+                            plan::ANALYZE_REPAIR_PROMPT,
+                            |v| {
+                                // 半结构化：缺字段用默认值补齐，不因为一个字段类型不对就整份丢弃
+                                let text = serde_json::to_string(v).unwrap_or_default();
+                                serde_json::from_str::<Analysis>(&text)
+                                    .map_err(|e| format!("schema 不匹配：{}", e))
+                            },
+                        )
+                        .map(|(a, _)| a)
+                        .or_else(|e| {
+                            // 两次都不是合法 JSON 时退化为纯文本评估（不显示任何建议任务，避免幻觉进计划）
+                            let fallback = Analysis {
+                                assessment: format!("（模型输出无法解析为 JSON：{}）", e),
+                                ..Default::default()
+                            };
+                            Ok::<Analysis, String>(fallback)
                         });
                         let _ = tx.send(Bg::Analyzed(res, hash));
                         ctx2.request_repaint();
@@ -1135,12 +1364,12 @@ impl App {
                     }
                 });
                 if add_all {
-                    let mut tasks = a.to_tasks(self.plan_seq);
-                    self.plan_seq += tasks.len();
-                    let n = tasks.len();
-                    self.plan.append(&mut tasks);
-                    self.sync_red_tasks();
-                    self.analysis_msg = format!("已加入 {} 条任务到计划", n);
+                    let (n, rep) = self.add_recommended_tasks(&a.recommended_tasks);
+                    self.analysis_msg = if rep.has_findings() {
+                        format!("已加入 {} 条任务；防幻觉校验：{}", n, rep.summary())
+                    } else {
+                        format!("已加入 {} 条任务到计划", n)
+                    };
                 }
                 egui::Grid::new("rec_grid").num_columns(5).striped(true).show(ui, |ui| {
                     ui.label("agent");
@@ -1155,22 +1384,14 @@ impl App {
                         ui.label(&r.title);
                         ui.label(r.targets.join(","));
                         if ui.button("加入").clicked() {
-                            if let Some(kind) = AgentKind::from_str(&r.agent) {
-                                let mut t = PlanTask::new(kind, self.plan_seq);
-                                self.plan_seq += 1;
-                                t.title = r.title.clone();
-                                t.objective = r.objective.clone();
-                                t.action = r.action.clone();
-                                t.targets = r.targets.clone();
-                                t.params = r.params.clone();
-                                t.rationale = r.rationale.clone();
-                                t.expected = r.expected.clone();
-                                self.plan.push(t);
-                                self.sync_red_tasks();
-                                self.analysis_msg = format!("已加入第 {} 条建议任务", i + 1);
+                            let (n, rep) = self.add_recommended_tasks(std::slice::from_ref(r));
+                            self.analysis_msg = if rep.has_findings() {
+                                format!("第 {} 条：加入 {} 条；防幻觉校验：{}", i + 1, n, rep.summary())
+                            } else if n == 0 {
+                                format!("第 {} 条：未加入（未知 agent 或未通过校验）", i + 1)
                             } else {
-                                self.analysis_msg = format!("未知 agent：{}", r.agent);
-                            }
+                                format!("已加入第 {} 条建议任务", i + 1)
+                            };
                         }
                         ui.end_row();
                     }

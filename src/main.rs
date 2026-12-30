@@ -4,9 +4,11 @@ mod app;
 mod audit;
 mod bus;
 mod config;
+mod guard;
 mod llm;
 mod loopctl;
 mod plan;
+mod rag;
 mod scope;
 mod util;
 

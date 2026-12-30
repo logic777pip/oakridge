@@ -111,6 +111,38 @@ pub fn chat(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String>
     chat_with_usage(cfg, system, user).map(|r| r.content)
 }
 
+/// 调 LLM 并解析 JSON；第一次输出不是合法 JSON 时，用修复提示再请求一次（只改格式、不许新增事实）。
+/// 返回 (解析结果, 两次合计消耗的 token)。模型输出非 JSON 时直接放弃循环/分析的代价太大，
+/// 一次廉价修复重试比“停下来让操作员重来”更省 token。
+pub fn chat_json_with_repair<T, F>(
+    cfg: &LlmConfig,
+    system: &str,
+    user: &str,
+    repair_system: &str,
+    parse: F,
+) -> Result<(T, usize), String>
+where
+    F: Fn(&Value) -> Result<T, String>,
+{
+    let r1 = chat_with_usage(cfg, system, user)?;
+    let mut used = r1.tokens;
+    if let Some(v) = extract_json(&r1.content) {
+        match parse(&v) {
+            Ok(t) => return Ok((t, used)),
+            Err(_) => { /* 字段不匹配也走修复重试 */ }
+        }
+    }
+    let repair_user = format!(
+        "下面文本不是符合 schema 的合法 JSON。只输出改写后的单个 JSON 对象，不要解释、不要 markdown、不要新增输入里没有的事实或编号：\n{}",
+        truncate_middle(&r1.content, 1200)
+    );
+    let r2 = chat_with_usage(cfg, repair_system, &repair_user)?;
+    used += r2.tokens;
+    let v = extract_json(&r2.content).ok_or_else(|| "模型两次输出都不是合法 JSON".to_string())?;
+    let parsed = parse(&v)?;
+    Ok((parsed, used))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

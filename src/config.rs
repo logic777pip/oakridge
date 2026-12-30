@@ -136,6 +136,33 @@ impl Default for LoopConfig {
     }
 }
 
+/// RAG 向量知识库参数（红队/蓝队方法论语料；本地哈希嵌入，不消耗 token）。
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct RagConfig {
+    /// 是否在提示词里注入知识片段
+    pub enabled: bool,
+    /// 每次检索返回的最大知识片段数（K1..Kn）
+    pub top_k: usize,
+    /// 每个知识片段的最大字符数（送进提示词的摘要长度）
+    pub max_snippet_chars: usize,
+    /// 最低余弦相似度阈值（低于它的片段不注入）
+    pub min_score: f32,
+    /// 额外语料目录（相对 data 目录或绝对路径）；data/kb 始终会被读取
+    pub kb_dir: String,
+}
+
+impl Default for RagConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            top_k: 3,
+            max_snippet_chars: 240,
+            min_score: 0.05,
+            kb_dir: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Config {
     #[serde(default)]
@@ -152,6 +179,8 @@ pub struct Config {
     pub local_api: LocalApiConfig,
     #[serde(rename = "loop", default)]
     pub loop_cfg: LoopConfig,
+    #[serde(default)]
+    pub rag: RagConfig,
 }
 
 impl Config {
@@ -197,6 +226,15 @@ impl Config {
         }
         if cfg.loop_cfg.wait_timeout_s == 0 {
             cfg.loop_cfg.wait_timeout_s = ld.wait_timeout_s;
+        }
+        if cfg.rag.top_k == 0 {
+            cfg.rag.top_k = RagConfig::default().top_k;
+        }
+        if cfg.rag.max_snippet_chars == 0 {
+            cfg.rag.max_snippet_chars = RagConfig::default().max_snippet_chars;
+        }
+        if cfg.rag.min_score <= 0.0 {
+            cfg.rag.min_score = RagConfig::default().min_score;
         }
         let _ = cfg.save();
         cfg

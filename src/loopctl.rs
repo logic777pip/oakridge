@@ -122,6 +122,7 @@ mod tests {
             params: Value::Null,
             rationale: String::new(),
             expected: String::new(),
+            basis: Vec::new(),
         }
     }
 

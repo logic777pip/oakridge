@@ -99,6 +99,60 @@ oakridge 是一整套自动任务框架，而不是单次下发：
 
 ---
 
+## 提示词与 RAG 向量知识库（面向红队/蓝队，防幻觉）
+
+模型输出只当作「建议」：一批**面向红蓝队、带防幻觉硬规则**的提示词 + 本地 **RAG 向量知识库** +
+确定性的**防幻觉校验**（guard）三件事配合，把「模型编造」挡在计划与下发之外。
+
+### 1. RAG 向量知识库（`src/rag.rs` + `kb/`）
+
+- **语料**：`kb/` 下三组 markdown（编译进二进制，也可由用户在 `data/kb/**/*.md` 或配置的
+  `rag.kb_dir` 增改/覆盖）：
+  - `kb/red/` 红队方法论：授权侦察与扫描、Web/认证测试、验证与证据规则（L0–L4）、报告纪律；
+  - `kb/blue/` 蓝队方法论：分级初判、隔离与封禁（TTL/回滚/保护名单）、取证与样本、检测与遥测、恢复与复盘；
+  - `kb/shared/` 共享：授权与 scope 边界、防幻觉规则、证据与置信度、执行 agent 能力与合法 action 清单。
+- **切块**：按 markdown `## ` 小节切块，单块 ≤ 420 字符；每块带 domain（red/blue/shared）与标题。
+- **向量（不花 token）**：本地哈希嵌入 —— ASCII 词项（小写）+ CJK 单字与二元组，FNV-1a 散列到
+  384 维带符号累加，L2 归一化；余弦相似度检索。不调用 embedding API，不把情报发给第三方，离线可用。
+- **索引缓存**：`data/kb_index.json`（块 + 向量 + 语料 hash）；hash 一致直接复用，语料变化自动重建。
+- **有界检索**：`rag.top_k`（默认 3）、`rag.max_snippet_chars`（默认 240）、`rag.min_score`（默认 0.05）。
+  命中片段以 `[K1]..[Kn]` 注入提示词；模型引用 K 编号后由 guard 核对是否真实存在。
+- **UI**：设置 → 「RAG 向量知识库」可开关、调参、查看语料统计（红/蓝/共享块数）、「重建知识索引」。
+
+```jsonc
+// data/config.json 的 rag 段
+"rag": { "enabled": true, "top_k": 3, "max_snippet_chars": 240, "min_score": 0.05, "kb_dir": "" }
+```
+
+### 2. 提示词（`src/plan.rs`）
+
+- `SYSTEM_PROMPT`（初始情报分析）与 `LOOP_SYSTEM_PROMPT`（每轮循环分析）重写为**红蓝双视角 + 防幻觉硬规则**：
+  1) 只依据输入情报/结果摘要与 `[K#]` 知识，**不得编造 IP/域名/端口/版本/CVE/命令输出**；
+  2) 资产 value 必须逐字来自输入；3) 假设必须标注 confidence 与 basis；4) 每个任务必须写
+     `rationale`（机制依据）、`expected`（可证伪的预期观察）、`basis`（引用任务 id 或 K#）；
+  5) 禁止 scope 外目标与 DoS/外传/持久化/社工；6) 预算有限，只给能推进目标的最小任务集。
+- 输出 schema 增加引用字段：`evidence_refs`（循环决策）与 `recommended_tasks[].basis`。
+- 知识片段由 `format_knowledge()` 渲染成 `knowledge (只能引用下列编号，不得编造编号): [K1] …`。
+- **JSON 修复重试**：输出不是合法 JSON 时，用 `LOOP_REPAIR_PROMPT` / `ANALYZE_REPAIR_PROMPT`
+  做**一次**格式改写重试（不许多加事实/编号），避免因格式问题直接停掉循环白烧已用 token。
+- token 仍然有界：系统提示约 250–350 token；知识片段受 top_k/字数上限约束；无对话历史。
+
+### 3. 防幻觉校验（`src/guard.rs`，确定性、无网络）
+
+LLM 的建议进入计划前必须过这几道硬校验（不通过就剔除并记入循环日志与审计 `grounding_guard`）：
+
+| 校验 | 规则 | 失败处理 |
+|---|---|---|
+| 引用 | `evidence_refs` / `basis` 只能引用真实存在的任务 id 或 `K1..Kn`（接受 `[K1]`、`k1` 写法归一化） | 不存在的引用剔除；任务若给了 basis 但全是伪造引用 → 整条丢弃 |
+| 目标 | red 任务 targets 必须在 scope targets 内且不在 excluded（IPv4 CIDR 包含与子集 / 域名精确与单层 `*.` 通配 / URL 边界匹配，防 `app.example.com.evil.com` 伪后缀） | 越界目标剔除；剩余为空 → 丢弃该任务 |
+| 动作 | red 任务的 action 必须在 scope `permitted_actions` 内 | 丢弃并记录原因；未授权任何动作时所有 red 任务被剔除 |
+| 归一化 | memdebug 的 action 归一为 `dynamic_analyze`；agent 名归一为 red/blue/memdebug | — |
+| 提示 | blue 动作不在已知类型内只记 note（仍下发，由 bluebox 裁决） | — |
+
+循环层还有任务去重（`loopctl::eligible_next_tasks`）与轮次/任务数/token 预算硬上限（见上一节）。
+
+---
+
 ## 令牌消耗控制（LLM API）
 
 - **只对显式操作调用**：只有点「分析（调用 LLM）」才发一次请求；没有后台轮询、没有自动重试。
@@ -150,7 +204,12 @@ $env:PTS_SCOPE_SIGN_EXE='<pts-console 目录>\pts-scope-sign.exe'; $env:PTS_SCOP
 cargo test scope::tests::cross_check_with_pts_scope_sign
 ```
 
-覆盖（18 项）：scope 签名/验签往返 + 篡改检出 + pts-scope-sign.exe 交叉验签；信封密封/解开/篡改；
+覆盖（32 项）：scope 签名/验签往返 + 篡改检出 + pts-scope-sign.exe 交叉验签；信封密封/解开/篡改；
 截断保留首尾；`dump_envelope_for_interop` / `open_envelope_from_python` 与 bluebox 跨语言互操作；
 自动编排循环：停止判定优先级（达成>受阻>预算>轮次>任务数）、任务去重与每轮上限、循环提示词有界且只含最新任务、
-LLM 响应 usage 解析与估算回退、多轮「下发→回传→再分析→达成」模拟。
+LLM 响应 usage 解析与估算回退、多轮「下发→回传→再分析→达成」模拟；
+RAG：CJK/ASCII 分词、嵌入确定性与归一化、切块长度与唯一 id、默认语料覆盖红/蓝/共享、
+红队与蓝队查询各自命中、索引缓存命中与语料变化后失效重建；
+防幻觉 guard：scope 目标匹配（CIDR/通配/URL 边界/excluded）、伪造引用剔除与整任务丢弃、
+越界目标与未授权动作剔除、memdebug 归一化、achieved 状态归一化、`[K1]`/`k1` 引用归一化；
+提示词：防幻觉规则/红蓝说明/引用要求存在、知识片段渲染与有无知识两种情况、老格式 JSON 兼容解析。
