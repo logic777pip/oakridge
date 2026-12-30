@@ -40,9 +40,17 @@ data/
 3. **任务编排**：任务列表（agent / action / title / objective / targets / params JSON / rationale / status / result）；
    新增红/蓝/动态分析任务、保存/加载计划；「下发全部待办」—— 需已签发 scope（红队动作不在
    `permitted_actions` 内会被拦下记 blocked）。页面上方是 **自动编排循环** 控制区（见下）。
-4. **Scope 授权**：起草 scope 全部字段 → 「提交人工确认签发…」→ 确认窗口（显示摘要 + 勾选“已人工核对
-   授权书与以上范围，确认签发” + 操作员）→ 用 `keys/operator.key` 做 HMAC-SHA256 签名（与 pts-console
-   `pts-scope-sign.exe` 同一口径，已交叉验证）→ 写 `data/scopes/` 并通过本地接口交给 pts-console。
+4. **Key 与 Scope 签发**（原「Scope 授权」页）：
+   - **① 签名密钥**：密钥文件路径（默认 `keys/operator.key`，相对 oakridge 目录）与 `key_id`；显示存在状态 /
+     字节数 / 指纹（sha256 前 16 位，不回显密钥）；「生成 256 位新密钥」生成 64 个 hex 字符（与 pts-console
+     `pts-scope-sign --generate-key` 同格式、可互换）；已存在时需勾选「覆盖已有密钥」。
+   - **② Scope 模板**：显示与 `pts-scope-sign --template` 同结构的完整模板 JSON（targets / excluded /
+     permitted_actions / requires_approval / limits / autonomy 示例值，可编辑）；「用内置模板重置」；
+     「应用模板 JSON 到表单」把模板解析成表单字段。
+   - **③ Scope 字段**：按书面授权填写全部字段（含 cloud_accounts / mobile_base_stations /
+     autonomy）→ 「提交人工确认签发…」→ 确认窗口（摘要 + 勾选“已人工核对授权书与以上范围，确认签发” +
+     操作员）→ 用所选密钥做 HMAC-SHA256 签名（与 pts-console `pts-scope-sign.exe` 同一口径，已交叉验证）→
+     写 `data/scopes/`、页面显示最近签发 JSON 预览，并通过本地接口交给 pts-console。
 5. **Agents 状态**：三端端点、健康检查、红队任务数 / 最近拉取时间 / 当前已签发 scope。
 6. **审计**：哈希链审计记录 + 「校验审计链」。
 
@@ -83,7 +91,7 @@ oakridge 是一整套自动任务框架，而不是单次下发：
 | **等待回传超时**（默认 300s） | `loop.wait_timeout_s`；超时任务记 failed 并继续判断 |
 | **操作员手动停止** | 「停止循环」/ 关闭应用 |
 
-循环只允许已签发 scope（`Scope 授权` 页人工确认后签发）生效；红队动作不在 `permitted_actions`
+循环只允许已签发 scope（`Key 与 Scope 签发` 页人工确认后签发）生效；红队动作不在 `permitted_actions`
 内的任务会被拦下记 `blocked`；下发仍走三个 agent 的既有接口，oakridge 自己不执行任何目标操作。
 所有循环事件（`loop_started` / `loop_stopped` 及原因、轮次、token）写入哈希链审计。
 循环参数保存在 `data/config.json` 的 `loop` 段。

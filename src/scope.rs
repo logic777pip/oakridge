@@ -1,4 +1,5 @@
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -201,6 +202,95 @@ impl ScopeDraft {
     }
 }
 
+// ------------------------------------------------------------------ 密钥与模板（Key 与 Scope 签发页）
+
+/// 生成新的 256 位（32 字节）HMAC 密钥并写入文件（64 个 hex 字符，无换行）。
+/// 格式与 pts-console `pts-scope-sign --generate-key` 完全一致，两边可互换使用。
+pub fn generate_key_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建密钥目录 {}：{}", parent.display(), e))?;
+        }
+    }
+    std::fs::write(path, hex::encode(key))
+        .map_err(|e| format!("无法写入密钥文件 {}：{}", path.display(), e))?;
+    Ok(key.to_vec())
+}
+
+/// 密钥指纹（用于界面展示，不泄露密钥本身）：sha256(密钥字节) 的前 16 个 hex 字符。
+pub fn key_fingerprint(key: &[u8]) -> String {
+    let h = sha256_hex(key);
+    h.chars().take(16).collect()
+}
+
+impl ScopeDraft {
+    /// 与 pts-console `pts-scope-sign --template` 相同结构的示例模板。
+    pub fn template() -> ScopeDraft {
+        let now = chrono::Local::now();
+        ScopeDraft {
+            scope_version: "1.0".into(),
+            engagement_id: "engagement-YYYY-QN-000".into(),
+            issued_by: IssuedBy {
+                organization: "Example Corp Security".into(),
+                contact: "security@example.com".into(),
+                authorization_ref: "AUTH-2026-0000".into(),
+            },
+            issued_at: now.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+            not_before: now.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+            not_after: (now + chrono::Duration::days(30))
+                .format("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string(),
+            targets: Targets {
+                cidrs: vec!["10.20.30.0/24".into()],
+                domains: vec!["app.example.com".into(), "*.test.example.com".into()],
+                urls: vec!["https://app.example.com/".into()],
+                cloud_accounts: Vec::new(),
+                llm_endpoints: Vec::new(),
+                mobile_base_stations: Vec::new(),
+            },
+            excluded: Excluded {
+                cidrs: vec!["10.20.30.240/28".into()],
+                domains: vec!["billing.example.com".into()],
+                reason: "生产计费系统不在本次范围".into(),
+            },
+            permitted_actions: vec![
+                "osint_lookup", "passive_recon", "audit_static", "audit_dependency",
+                "audit_config", "audit_cloud_posture", "active_scan", "service_fingerprint",
+                "content_discovery", "auth_testing", "credential_use", "exploit_verification",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            denied_actions: vec![
+                "denial_of_service", "data_exfiltration", "persistence", "social_engineering",
+                "physical", "supply_chain", "llm_data_extraction", "destructive_llm_test",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            requires_approval: vec!["credential_use", "exploit_verification"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            limits: Limits::default(),
+            autonomy: Autonomy::default(),
+        }
+    }
+
+    pub fn template_json_pretty() -> String {
+        serde_json::to_string_pretty(&ScopeDraft::template()).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+/// 把模板文本（JSON）解析回 ScopeDraft（应用模板到表单用）。
+pub fn draft_from_json_str(text: &str) -> Result<ScopeDraft, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("模板不是合法 JSON：{}", e))?;
+    serde_json::from_value::<ScopeDraft>(v).map_err(|e| format!("模板字段不符合 scope 结构：{}", e))
+}
+
 /// 验签（与 pts-console 同一口径）：去掉 signature 后的紧凑 JSON 做 HMAC-SHA256。
 pub fn verify_signed_scope(scope: &Value, key: &[u8]) -> Result<(), String> {
     let mut body = scope.clone();
@@ -259,6 +349,56 @@ mod tests {
         let mut d2 = sample_draft();
         d2.requires_approval.push("write_action".into());
         assert!(d2.validate().is_err());
+    }
+
+    #[test]
+    fn generate_key_file_writes_64_hex_chars_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("oakridge-keytest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("keys").join("operator.key");
+        let key = generate_key_file(&path).unwrap();
+        assert_eq!(key.len(), 32, "256 位密钥");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), 64, "文件应为 64 个 hex 字符");
+        assert!(text.chars().all(|c| c.is_ascii_hexdigit()));
+        let loaded = load_key(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded, key);
+        assert_eq!(key_fingerprint(&key).len(), 16);
+        // 两次生成应不同
+        let key2 = generate_key_file(&path).unwrap();
+        assert_ne!(key, key2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_matches_pts_scope_sign_structure_and_validates() {
+        let t = ScopeDraft::template();
+        t.validate().expect("内置模板应通过校验");
+        assert_eq!(t.scope_version, "1.0");
+        assert_eq!(t.engagement_id, "engagement-YYYY-QN-000");
+        assert_eq!(t.issued_by.organization, "Example Corp Security");
+        assert_eq!(t.targets.cidrs, vec!["10.20.30.0/24".to_string()]);
+        assert!(t.targets.domains.contains(&"*.test.example.com".to_string()));
+        assert_eq!(t.excluded.cidrs, vec!["10.20.30.240/28".to_string()]);
+        assert!(t.permitted_actions.contains(&"credential_use".to_string()));
+        assert!(t.permitted_actions.contains(&"exploit_verification".to_string()));
+        assert_eq!(t.requires_approval, vec!["credential_use".to_string(), "exploit_verification".to_string()]);
+        assert_eq!(t.limits.max_concurrency, 2);
+        assert_eq!(t.limits.max_requests_per_second, 5);
+        assert_eq!(t.limits.max_scan_duration_minutes, 120);
+        assert!(!t.autonomy.active_requires_approval);
+        assert_eq!(t.autonomy.max_autonomous_actions, 300);
+        assert_eq!(t.denied_actions.len(), 8);
+
+        // 模板 JSON 往返：可解析回同结构并签名/验签
+        let pretty = ScopeDraft::template_json_pretty();
+        let back = draft_from_json_str(&pretty).unwrap();
+        assert_eq!(back.engagement_id, t.engagement_id);
+        assert_eq!(back.targets.domains, t.targets.domains);
+        let key = vec![0x24u8; 32];
+        let signed = back.sign(&key, "operator-key").unwrap();
+        verify_signed_scope(&signed, &key).unwrap();
+        assert!(draft_from_json_str("{not json").is_err());
     }
 
     /// 交叉验证：与 PTS-Console 的 pts-scope-sign.exe 同一口径（设置环境变量后启用）。

@@ -71,6 +71,14 @@ pub struct App {
     scope_excl_domains: String,
     scope_permitted: String,
     scope_requires: String,
+    scope_cloud: String,
+    scope_mobile: String,
+    scope_active_requires_approval: bool,
+    scope_max_autonomous_actions: u32,
+    scope_template_json: String,
+    scope_signed_json: String,
+    scope_key_msg: String,
+    scope_key_overwrite: bool,
     scope_msg: String,
     confirm_open: bool,
     confirm_checked: bool,
@@ -154,6 +162,14 @@ impl App {
             scope_excl_domains: String::new(),
             scope_permitted: "osint_lookup,passive_recon,audit_static,audit_dependency,audit_config,audit_cloud_posture,active_scan,service_fingerprint,content_discovery,auth_testing,credential_use,exploit_verification".into(),
             scope_requires: "credential_use,exploit_verification".into(),
+            scope_cloud: String::new(),
+            scope_mobile: String::new(),
+            scope_active_requires_approval: false,
+            scope_max_autonomous_actions: 300,
+            scope_template_json: ScopeDraft::template_json_pretty(),
+            scope_signed_json: String::new(),
+            scope_key_msg: String::new(),
+            scope_key_overwrite: false,
             scope_msg: String::new(),
             confirm_open: false,
             confirm_checked: false,
@@ -191,12 +207,100 @@ impl App {
         d.targets.cidrs = split_list(&self.scope_cidrs);
         d.targets.domains = split_list(&self.scope_domains);
         d.targets.urls = split_list(&self.scope_urls);
+        d.targets.cloud_accounts = split_list(&self.scope_cloud);
+        d.targets.mobile_base_stations = split_list(&self.scope_mobile);
         d.targets.llm_endpoints = split_list(&self.scope_llm);
         d.excluded.cidrs = split_list(&self.scope_excl_cidrs);
         d.excluded.domains = split_list(&self.scope_excl_domains);
         d.permitted_actions = split_list(&self.scope_permitted);
         d.requires_approval = split_list(&self.scope_requires);
+        d.autonomy.active_requires_approval = self.scope_active_requires_approval;
+        d.autonomy.max_autonomous_actions = self.scope_max_autonomous_actions;
         d
+    }
+
+    /// 把 ScopeDraft 的全部字段回填到 UI 表单。
+    fn apply_draft_to_fields(&mut self, d: &ScopeDraft) {
+        self.scope = d.clone();
+        self.scope_cidrs = d.targets.cidrs.join(", ");
+        self.scope_domains = d.targets.domains.join(", ");
+        self.scope_urls = d.targets.urls.join(", ");
+        self.scope_cloud = d.targets.cloud_accounts.join(", ");
+        self.scope_mobile = d.targets.mobile_base_stations.join(", ");
+        self.scope_llm = d.targets.llm_endpoints.join(", ");
+        self.scope_excl_cidrs = d.excluded.cidrs.join(", ");
+        self.scope_excl_domains = d.excluded.domains.join(", ");
+        self.scope_permitted = d.permitted_actions.join(", ");
+        self.scope_requires = d.requires_approval.join(", ");
+        self.scope_active_requires_approval = d.autonomy.active_requires_approval;
+        self.scope_max_autonomous_actions = d.autonomy.max_autonomous_actions;
+    }
+
+    /// 把内置模板（与 pts-scope-sign --template 同结构）载入表单与模板编辑框。
+    fn load_scope_template(&mut self) {
+        let d = ScopeDraft::template();
+        self.scope_template_json = ScopeDraft::template_json_pretty();
+        self.apply_draft_to_fields(&d);
+        self.scope_msg = "已载入内置模板（示例值，请按书面授权修改后再签发）".into();
+    }
+
+    /// 解析模板编辑框中的 JSON 并应用到表单。
+    fn apply_template_json(&mut self) {
+        match scope::draft_from_json_str(&self.scope_template_json) {
+            Ok(d) => {
+                self.apply_draft_to_fields(&d);
+                self.scope_msg = "已把模板 JSON 应用到表单".into();
+            }
+            Err(e) => self.scope_msg = format!("模板 JSON 无法应用：{}", e),
+        }
+    }
+
+    /// 解析后的密钥文件路径（相对路径相对 oakridge 的 home_dir）。
+    fn scope_key_path(&self) -> std::path::PathBuf {
+        crate::util::home_path(&self.cfg.paths.scope_key)
+    }
+
+    /// 密钥文件状态文本：存在/缺失 + 字节数 + 指纹（不回显密钥本身）。
+    fn scope_key_status_text(&self) -> String {
+        let path = self.scope_key_path();
+        match scope::load_key(&path.to_string_lossy()) {
+            Ok(k) => format!(
+                "已存在：{}（{} 字节 = {} 位，指纹 {}）",
+                path.display(),
+                k.len(),
+                k.len() * 8,
+                scope::key_fingerprint(&k)
+            ),
+            Err(_) if !path.exists() => format!("尚未生成：{}", path.display()),
+            Err(e) => format!("密钥不可用：{}", e),
+        }
+    }
+
+    /// 生成新的 256 位密钥文件（已存在时需勾选「覆盖已有密钥」）。
+    fn generate_scope_key(&mut self) {
+        let path = self.scope_key_path();
+        if path.exists() && !self.scope_key_overwrite {
+            self.scope_key_msg = format!(
+                "密钥文件已存在：{}。若确认要覆盖旧密钥（旧 scope 将无法再验签），请勾选「覆盖已有密钥」后再生成。",
+                path.display()
+            );
+            return;
+        }
+        match scope::generate_key_file(&path) {
+            Ok(key) => {
+                let fp = scope::key_fingerprint(&key);
+                self.scope_key_msg = format!(
+                    "已生成 256 位密钥：{}（指纹 {}）。请妥善保管，不要提交到版本库。",
+                    path.display(),
+                    fp
+                );
+                let _ = self
+                    .audit
+                    .append("scope_key_generated", serde_json::json!({"path": path.display().to_string(), "fingerprint": fp}));
+                let _ = self.cfg.save();
+            }
+            Err(e) => self.scope_key_msg = format!("生成密钥失败：{}", e),
+        }
     }
 
     fn intel_hash(&self) -> String {
@@ -1053,7 +1157,7 @@ impl eframe::App for App {
                 (Tab::Settings, "模型与设置"),
                 (Tab::Intel, "情报与目标"),
                 (Tab::Plan, "任务编排"),
-                (Tab::Scope, "Scope 授权"),
+                (Tab::Scope, "Key 与 Scope 签发"),
                 (Tab::Agents, "Agents 状态"),
                 (Tab::Audit, "审计"),
             ] {
@@ -1569,76 +1673,159 @@ impl App {
     }
 
     fn ui_scope(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Scope 授权（需人工确认后签发）");
-        ui.label("oakridge 只负责起草 scope；签发必须由操作员在确认对话框中人工核对后完成，签名密钥读取本地 keys/operator.key。");
+        ui.heading("Key 与 Scope 签发（人工确认后签发）");
+        ui.label("本页统一管理：签名密钥（生成/读取）→ Scope 模板（显示/应用）→ Scope 字段 → 人工确认后签发。");
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("scope_grid").num_columns(2).show(ui, |ui| {
-                ui.label("engagement_id");
-                ui.text_edit_singleline(&mut self.scope.engagement_id);
-                ui.end_row();
-                ui.label("organization");
-                ui.text_edit_singleline(&mut self.scope.issued_by.organization);
-                ui.end_row();
-                ui.label("contact");
-                ui.text_edit_singleline(&mut self.scope.issued_by.contact);
-                ui.end_row();
-                ui.label("authorization_ref");
-                ui.text_edit_singleline(&mut self.scope.issued_by.authorization_ref);
-                ui.end_row();
-                ui.label("not_before");
-                ui.text_edit_singleline(&mut self.scope.not_before);
-                ui.end_row();
-                ui.label("not_after");
-                ui.text_edit_singleline(&mut self.scope.not_after);
-                ui.end_row();
-                ui.label("targets.cidrs");
-                ui.text_edit_multiline(&mut self.scope_cidrs);
-                ui.end_row();
-                ui.label("targets.domains");
-                ui.text_edit_multiline(&mut self.scope_domains);
-                ui.end_row();
-                ui.label("targets.urls");
-                ui.text_edit_multiline(&mut self.scope_urls);
-                ui.end_row();
-                ui.label("targets.llm_endpoints");
-                ui.text_edit_multiline(&mut self.scope_llm);
-                ui.end_row();
-                ui.label("excluded.cidrs");
-                ui.text_edit_multiline(&mut self.scope_excl_cidrs);
-                ui.end_row();
-                ui.label("excluded.domains");
-                ui.text_edit_multiline(&mut self.scope_excl_domains);
-                ui.end_row();
-                ui.label("excluded.reason");
-                ui.text_edit_singleline(&mut self.scope.excluded.reason);
-                ui.end_row();
-                ui.label("permitted_actions");
-                ui.text_edit_multiline(&mut self.scope_permitted);
-                ui.end_row();
-                ui.label("requires_approval");
-                ui.text_edit_multiline(&mut self.scope_requires);
-                ui.end_row();
-                ui.label("limits.max_concurrency");
-                ui.add(egui::DragValue::new(&mut self.scope.limits.max_concurrency).range(1..=8));
-                ui.end_row();
-                ui.label("limits.max_requests_per_second");
-                ui.add(egui::DragValue::new(&mut self.scope.limits.max_requests_per_second).range(1..=100));
-                ui.end_row();
-                ui.label("limits.max_scan_duration_minutes");
-                ui.add(egui::DragValue::new(&mut self.scope.limits.max_scan_duration_minutes).range(1..=1440));
-                ui.end_row();
-            });
-            if ui.button("提交人工确认签发…").clicked() {
-                match self.draft_from_fields().validate() {
-                    Ok(_) => {
-                        self.confirm_checked = false;
-                        self.confirm_open = true;
+            // ---- 1) 签名密钥
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.heading("1) 签名密钥（HMAC-SHA256，256 位）");
+                ui.label("密钥为 256 位随机数（64 个 hex 字符），与 pts-console 的 pts-scope-sign 同一格式、可互相使用；密钥不离开本机，不要提交到版本库。");
+                egui::Grid::new("scope_key_grid").num_columns(2).show(ui, |ui| {
+                    ui.label("密钥文件路径（相对 oakridge 目录或绝对路径）");
+                    ui.text_edit_singleline(&mut self.cfg.paths.scope_key);
+                    ui.end_row();
+                    ui.label("key_id（写入 signature.key_id）");
+                    ui.text_edit_singleline(&mut self.cfg.paths.scope_key_id);
+                    ui.end_row();
+                });
+                let status = self.scope_key_status_text();
+                ui.colored_label(egui::Color32::from_rgb(140, 180, 220), status);
+                ui.horizontal(|ui| {
+                    if ui.button("生成 256 位新密钥").clicked() {
+                        self.generate_scope_key();
                     }
-                    Err(e) => self.scope_msg = format!("scope 校验失败：{}", e),
+                    ui.checkbox(&mut self.scope_key_overwrite, "覆盖已有密钥（旧 scope 将无法再验签）");
+                    if ui.button("刷新密钥状态").clicked() {
+                        self.scope_key_msg = self.scope_key_status_text();
+                    }
+                });
+                if !self.scope_key_msg.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(200, 180, 100), &self.scope_key_msg);
                 }
-            }
+            });
+
+            ui.add_space(6.0);
+
+            // ---- 2) Scope 模板
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.heading("2) Scope 模板（与 pts-scope-sign --template 同结构）");
+                ui.label("模板展示全部字段与示例值（targets / excluded / permitted_actions / requires_approval / limits / autonomy）。可按书面授权修改模板文本后点「应用模板 JSON 到表单」。");
+                egui::ScrollArea::vertical().max_height(260.0).id_salt("scope_template_scroll").show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.scope_template_json)
+                            .code_editor()
+                            .desired_rows(18)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("用内置模板重置").clicked() {
+                        self.load_scope_template();
+                    }
+                    if ui.button("应用模板 JSON 到表单").clicked() {
+                        self.apply_template_json();
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // ---- 3) Scope 字段
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.heading("3) Scope 字段（按书面授权填写）");
+                egui::Grid::new("scope_grid").num_columns(2).show(ui, |ui| {
+                    ui.label("engagement_id");
+                    ui.text_edit_singleline(&mut self.scope.engagement_id);
+                    ui.end_row();
+                    ui.label("organization");
+                    ui.text_edit_singleline(&mut self.scope.issued_by.organization);
+                    ui.end_row();
+                    ui.label("contact");
+                    ui.text_edit_singleline(&mut self.scope.issued_by.contact);
+                    ui.end_row();
+                    ui.label("authorization_ref");
+                    ui.text_edit_singleline(&mut self.scope.issued_by.authorization_ref);
+                    ui.end_row();
+                    ui.label("not_before");
+                    ui.text_edit_singleline(&mut self.scope.not_before);
+                    ui.end_row();
+                    ui.label("not_after");
+                    ui.text_edit_singleline(&mut self.scope.not_after);
+                    ui.end_row();
+                    ui.label("targets.cidrs");
+                    ui.text_edit_multiline(&mut self.scope_cidrs);
+                    ui.end_row();
+                    ui.label("targets.domains");
+                    ui.text_edit_multiline(&mut self.scope_domains);
+                    ui.end_row();
+                    ui.label("targets.urls");
+                    ui.text_edit_multiline(&mut self.scope_urls);
+                    ui.end_row();
+                    ui.label("targets.cloud_accounts");
+                    ui.text_edit_multiline(&mut self.scope_cloud);
+                    ui.end_row();
+                    ui.label("targets.mobile_base_stations");
+                    ui.text_edit_multiline(&mut self.scope_mobile);
+                    ui.end_row();
+                    ui.label("targets.llm_endpoints");
+                    ui.text_edit_multiline(&mut self.scope_llm);
+                    ui.end_row();
+                    ui.label("excluded.cidrs");
+                    ui.text_edit_multiline(&mut self.scope_excl_cidrs);
+                    ui.end_row();
+                    ui.label("excluded.domains");
+                    ui.text_edit_multiline(&mut self.scope_excl_domains);
+                    ui.end_row();
+                    ui.label("excluded.reason");
+                    ui.text_edit_singleline(&mut self.scope.excluded.reason);
+                    ui.end_row();
+                    ui.label("permitted_actions");
+                    ui.text_edit_multiline(&mut self.scope_permitted);
+                    ui.end_row();
+                    ui.label("requires_approval");
+                    ui.text_edit_multiline(&mut self.scope_requires);
+                    ui.end_row();
+                    ui.label("limits.max_concurrency");
+                    ui.add(egui::DragValue::new(&mut self.scope.limits.max_concurrency).range(1..=8));
+                    ui.end_row();
+                    ui.label("limits.max_requests_per_second");
+                    ui.add(egui::DragValue::new(&mut self.scope.limits.max_requests_per_second).range(1..=100));
+                    ui.end_row();
+                    ui.label("limits.max_scan_duration_minutes");
+                    ui.add(egui::DragValue::new(&mut self.scope.limits.max_scan_duration_minutes).range(1..=1440));
+                    ui.end_row();
+                    ui.label("autonomy.active_requires_approval");
+                    ui.checkbox(&mut self.scope_active_requires_approval, "主动动作也需人工确认（收紧）");
+                    ui.end_row();
+                    ui.label("autonomy.max_autonomous_actions");
+                    ui.add(egui::DragValue::new(&mut self.scope_max_autonomous_actions).range(0..=10000));
+                    ui.end_row();
+                });
+            });
+
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                if ui.button("提交人工确认签发…").clicked() {
+                    match self.draft_from_fields().validate() {
+                        Ok(_) => {
+                            self.confirm_checked = false;
+                            self.confirm_open = true;
+                        }
+                        Err(e) => self.scope_msg = format!("scope 校验失败：{}", e),
+                    }
+                }
+                ui.small(format!("签名密钥：{}（key_id={}）", self.scope_key_path().display(), self.cfg.paths.scope_key_id));
+            });
             if !self.scope_msg.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(200, 180, 100), &self.scope_msg);
+            }
+            if !self.scope_signed_json.is_empty() {
+                ui.add_space(4.0);
+                ui.heading("4) 最近签发的 scope（预览）");
+                egui::ScrollArea::vertical().max_height(220.0).id_salt("scope_signed_scroll").show(ui, |ui| {
+                    ui.monospace(&self.scope_signed_json);
+                });
             }
         });
     }
@@ -1687,7 +1874,8 @@ impl App {
 
     fn sign_scope_now(&mut self) {
         let draft = self.draft_from_fields();
-        let key = match scope::load_key(&self.cfg.paths.scope_key) {
+        let key_path = self.scope_key_path();
+        let key = match scope::load_key(&key_path.to_string_lossy()) {
             Ok(k) => k,
             Err(e) => {
                 self.scope_msg = format!("无法签发：{}", e);
@@ -1729,6 +1917,7 @@ impl App {
                         "issued_at": issued_at,
                     }),
                 );
+                self.scope_signed_json = serde_json::to_string_pretty(&signed).unwrap_or_default();
                 self.scope_msg = format!("已人工确认并签发：{}", path.display());
             }
             Err(e) => self.scope_msg = format!("写入失败：{}", e),

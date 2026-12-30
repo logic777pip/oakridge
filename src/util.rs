@@ -22,6 +22,17 @@ pub fn data_dir() -> PathBuf {
     home_dir().join("data")
 }
 
+/// 把配置里的相对路径解析为相对 home_dir() 的绝对路径（绝对路径原样返回）。
+pub fn home_path(p: &str) -> PathBuf {
+    let t = p.trim();
+    let pb = PathBuf::from(t);
+    if pb.is_absolute() {
+        pb
+    } else {
+        home_dir().join(pb)
+    }
+}
+
 pub fn ensure_dirs() -> std::io::Result<()> {
     let d = data_dir();
     fs::create_dir_all(&d)?;
